@@ -1221,6 +1221,40 @@ describe('COOP', function () {
 	})
 
 
+	it('Regression: a fully withdrawn voter can still claim vote-based emissions', async () => {
+		const { vars: before } = await this.carol.readAAStateVars(this.coop_aa)
+		const withdrawnUser = before['user_' + this.carolAddress]
+		expect(withdrawnUser.balance).to.eq(0)
+		expect(withdrawnUser.bytes_balance).to.eq(0)
+		expect(withdrawnUser.total_balance).to.eq(0)
+		expect(withdrawnUser.votes).to.be.gt(0)
+
+		await this.timetravel('1d')
+		const { unit, error } = await this.carol.triggerAaWithData({
+			toAddress: this.coop_aa,
+			amount: 10_000,
+			data: { claim: 1 },
+		})
+		expect(error).to.be.null
+		expect(unit).to.be.validUnit
+
+		const { response } = await this.network.getAaResponseToUnitOnNode(this.carol, unit)
+		expect(response.bounced).to.be.false
+		expect(response.response.error).to.be.undefined
+		expect(response.response_unit).to.be.validUnit
+
+		const { unitObj } = await this.carol.getUnitInfo({ unit: response.response_unit })
+		const payments = Utils.getExternalPayments(unitObj)
+		const carolPayment = payments.find(p => p.address === this.carolAddress && p.asset === this.asset)
+		expect(carolPayment, 'withdrawn user receives a COOP payment').to.exist
+		expect(carolPayment.amount).to.be.gt(0)
+
+		const { vars: after } = await this.carol.readAAStateVars(this.coop_aa)
+		expect(after['user_' + this.carolAddress].balance).to.eq(0)
+		expect(after['user_' + this.carolAddress].votes).to.be.gt(0)
+	})
+
+
 	after(async () => {
 		await this.network.stop()
 	})
