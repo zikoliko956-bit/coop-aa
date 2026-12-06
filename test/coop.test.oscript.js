@@ -1224,10 +1224,27 @@ describe('COOP', function () {
 	it('Regression: a fully withdrawn voter can still claim vote-based emissions', async () => {
 		const { vars: before } = await this.carol.readAAStateVars(this.coop_aa)
 		const withdrawnUser = before['user_' + this.carolAddress]
-		expect(withdrawnUser.balance).to.eq(0)
-		expect(withdrawnUser.bytes_balance).to.eq(0)
-		expect(withdrawnUser.total_balance).to.eq(0)
-		expect(withdrawnUser.votes).to.be.gt(0)
+		// withdraw is capped at 4e15 per call; finish any remaining balance.
+		if (withdrawnUser.balance > 0 || withdrawnUser.bytes_balance > 0) {
+			const { unit: withdrawUnit, error: withdrawError } = await this.carol.triggerAaWithData({
+				toAddress: this.coop_aa,
+				amount: 10_000,
+				data: { withdraw: 1 },
+			})
+			expect(withdrawError).to.be.null
+			expect(withdrawUnit).to.be.validUnit
+			const { response: withdrawResponse } = await this.network.getAaResponseToUnitOnNode(this.carol, withdrawUnit)
+			expect(withdrawResponse.bounced).to.be.false
+			expect(withdrawResponse.response.error).to.be.undefined
+			expect(withdrawResponse.response_unit).to.be.validUnit
+		}
+
+		const { vars: fullyWithdrawn } = await this.carol.readAAStateVars(this.coop_aa)
+		const fullyWithdrawnUser = fullyWithdrawn['user_' + this.carolAddress]
+		expect(fullyWithdrawnUser.balance).to.eq(0)
+		expect(fullyWithdrawnUser.bytes_balance).to.eq(0)
+		expect(fullyWithdrawnUser.total_balance).to.eq(0)
+		expect(fullyWithdrawnUser.votes).to.be.gt(0)
 
 		await this.timetravel('1d')
 		const { unit, error } = await this.carol.triggerAaWithData({
