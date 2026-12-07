@@ -1162,52 +1162,101 @@ describe('COOP', function () {
 	})
 
 
-	it('Carol withdraws', async () => {
+	it('Carol withdraws, then claims emissions from an expired stale vote', async () => {
 		const timestamp = await this.timetravel('490d')
 		this.update_emissions(timestamp)
+		this.update_user(this.carol_profile, timestamp)
+		expect(this.carol_profile.liquid_balance).to.be.gt(0)
 		this.check_totals()
 
-		const { unit, error } = await this.carol.triggerAaWithData({
+		const original_unlock_date = this.carol_profile.unlock_date
+		const pre_withdraw_claim_amount = Math.floor(this.carol_profile.liquid_balance)
+		expect(pre_withdraw_claim_amount).to.be.gt(0)
+		const { unit: pre_claim_unit, error: pre_claim_error } = await this.carol.triggerAaWithData({
+			toAddress: this.coop_aa,
+			amount: 10000,
+			data: {
+				claim: 1,
+				restake_percent: 0,
+			},
+		})
+		expect(pre_claim_error).to.be.null
+		expect(pre_claim_unit).to.be.validUnit
+
+		const { response: pre_claim_response } = await this.network.getAaResponseToUnitOnNode(this.carol, pre_claim_unit)
+		expect(pre_claim_response.response.error).to.be.undefined
+		expect(pre_claim_response.bounced).to.be.false
+		expect(pre_claim_response.response_unit).to.be.validUnit
+		expect(pre_claim_response.response.responseVars.message).to.eq('Claimed')
+
+		const { unitObj: pre_claim_unit_obj } = await this.carol.getUnitInfo({ unit: pre_claim_response.response_unit })
+		expect(Utils.getExternalPayments(pre_claim_unit_obj)).to.deep.equalInAnyOrder([
+			{
+				asset: this.asset,
+				address: this.carolAddress,
+				amount: pre_withdraw_claim_amount,
+			},
+		])
+		this.carol_profile.liquid_balance = 0
+		const { vars: pre_claim_vars } = await this.carol.readAAStateVars(this.coop_aa)
+		expect(pre_claim_vars['user_' + this.carolAddress]).to.deepCloseTo(this.carol_profile, 13)
+		expect(pre_claim_vars.state).to.deepCloseTo(this.state, 13)
+		this.check_totals()
+
+		// The pre-withdraw claim checkpoints all rewards earned before exit.
+		const first_withdraw_amount = Math.min(this.carol_profile.balance, 4e15)
+		expect(first_withdraw_amount).to.eq(this.carol_profile.balance)
+		const first_withdraw_payment = Math.floor(first_withdraw_amount + this.carol_profile.liquid_balance)
+		const { unit: first_withdraw_unit, error: first_withdraw_error } = await this.carol.triggerAaWithData({
 			toAddress: this.coop_aa,
 			amount: 10000,
 			data: {
 				withdraw: 1,
 			},
 		})
-		expect(error).to.be.null
-		expect(unit).to.be.validUnit
+		expect(first_withdraw_error).to.be.null
+		expect(first_withdraw_unit).to.be.validUnit
 
-		const { response } = await this.network.getAaResponseToUnitOnNode(this.carol, unit)
-		expect(response.response.error).to.be.undefined
-		expect(response.bounced).to.be.false
-		expect(response.response_unit).to.be.validUnit
+		const { response: first_withdraw_response } = await this.network.getAaResponseToUnitOnNode(this.carol, first_withdraw_unit)
+		expect(first_withdraw_response.response.error).to.be.undefined
+		expect(first_withdraw_response.bounced).to.be.false
+		expect(first_withdraw_response.response_unit).to.be.validUnit
+		expect(first_withdraw_response.response.responseVars.message).to.eq('Withdrawn')
 
-		const { unitObj } = await this.carol.getUnitInfo({ unit: response.response_unit })
-		console.log(Utils.getExternalPayments(unitObj))
-		expect(Utils.getExternalPayments(unitObj)).to.deep.equalInAnyOrder([
+		const { unitObj: first_withdraw_unit_obj } = await this.carol.getUnitInfo({ unit: first_withdraw_response.response_unit })
+		expect(Utils.getExternalPayments(first_withdraw_unit_obj)).to.deep.equalInAnyOrder([
 			{
 				asset: this.asset,
 				address: this.carolAddress,
-				amount: Math.floor(this.carol_profile.balance + this.carol_profile.liquid_balance),
+				amount: first_withdraw_payment,
 			},
 			{
 				address: this.governance_aa,
 				amount: 1000,
 			},
 		])
-		
-		this.state.total_locked -= this.carol_profile.balance
+
+		const first_new_balance = this.carol_profile.balance - first_withdraw_amount
+		this.state.total_locked -= first_withdraw_amount
 		this.state.total_locked_bytes -= this.carol_profile.bytes_balance
-		this.state.total_votes_bal -= this.carol_profile.total_balance * (this.carol_profile.votes || 0)
-		this.carol_profile.balance = 0
+		this.state.total_votes_bal -= (this.carol_profile.total_balance - first_new_balance) * (this.carol_profile.votes || 0)
+		this.carol_profile.balance = first_new_balance
 		this.carol_profile.bytes_balance = 0
 		this.carol_profile.liquid_balance = 0
-		this.carol_profile.total_balance = 0
-		
-		const { vars } = await this.carol.readAAStateVars(this.coop_aa)
-		expect(vars['user_' + this.carolAddress]).to.deepCloseTo(this.carol_profile, 13)
-		expect(vars.state).to.deepCloseTo(this.state, 13)
+		this.carol_profile.total_balance = this.carol_profile.balance
+
+		const { vars: first_withdraw_vars } = await this.carol.readAAStateVars(this.coop_aa)
+		expect(first_withdraw_vars['user_' + this.carolAddress]).to.deepCloseTo(this.carol_profile, 13)
+		expect(first_withdraw_vars.state).to.deepCloseTo(this.state, 13)
 		this.check_totals()
+		expect(this.carol_profile.balance).to.eq(0)
+		expect(this.carol_profile.votes).to.be.gt(0)
+
+		// Carol's vote is older than the 90-day lifetime but remains in COOP state.
+		const carol_self_vote = first_withdraw_vars['vote_' + this.carolAddress + '_' + this.carolAddress]
+		expect(carol_self_vote).to.exist
+		expect(timestamp - carol_self_vote.ts).to.be.gt(90 * 24 * 3600)
+		expect(first_withdraw_vars.state.total_votes).to.deepCloseTo(this.state.total_votes, 14)
 
 		this.carolVotes.by_votes_share.sqrt_balance = 0
 		const { vars: governance_vars } = await this.carol.readAAStateVars(this.governance_aa)
@@ -1218,57 +1267,116 @@ describe('COOP', function () {
 		}
 		checkVar('by_votes_share', 0.3)
 		expect(governance_vars['votes_' + this.carolAddress]).deep.eq(this.carolVotes)
-	})
 
+		// One day after exit, only the vote-based reward component can accrue:
+		// Carol's old total_balance is zero, while her stale votes are still counted.
+		const post_withdraw_timestamp = await this.timetravel('30d')
+		const locked_emissions_before_period = this.state.locked_emissions
+		const liquid_emissions_before_period = this.state.liquid_emissions
+		this.update_emissions(post_withdraw_timestamp)
+		const period_locked_emissions = this.state.locked_emissions - locked_emissions_before_period
+		const period_liquid_emissions = this.state.liquid_emissions - liquid_emissions_before_period
+		const stale_votes = this.carol_profile.votes
+		const previous_locked_per_vote = this.carol_profile.last_locked_emissions_per_vote
+		const previous_liquid_per_vote = this.carol_profile.last_liquid_emissions_per_vote
+		const expected_stale_locked = this.variables.by_votes_share * stale_votes * (this.state.locked_emissions_per_vote - previous_locked_per_vote)
+		const expected_stale_liquid = this.variables.by_votes_share * stale_votes * (this.state.liquid_emissions_per_vote - previous_liquid_per_vote)
+		const vote_pool_locked = this.variables.by_votes_share * period_locked_emissions
+		const vote_pool_liquid = this.variables.by_votes_share * period_liquid_emissions
+		const stale_vote_fraction = stale_votes / this.state.total_votes
+		const active_shortfall_locked = vote_pool_locked * stale_vote_fraction
+		const active_shortfall_liquid = vote_pool_liquid * stale_vote_fraction
+		console.log('STALE_VOTE_METRICS', JSON.stringify({by_votes_share: this.variables.by_votes_share, stale_votes, total_votes: this.state.total_votes, stale_vote_fraction, period_locked_emissions, period_liquid_emissions, vote_pool_locked, vote_pool_liquid, expected_stale_locked, expected_stale_liquid, active_shortfall_locked, active_shortfall_liquid, previous_locked_per_vote, previous_liquid_per_vote, current_locked_per_vote: this.state.locked_emissions_per_vote, current_liquid_per_vote: this.state.liquid_emissions_per_vote, total_votes_bal: this.state.total_votes_bal, carol_balance_before_update: this.carol_profile.balance, carol_liquid_before_update: this.carol_profile.liquid_balance}));
+		expect(active_shortfall_locked).to.be.closeTo(expected_stale_locked, 1e-5)
+		expect(active_shortfall_liquid).to.be.closeTo(expected_stale_liquid, 1e-5)
+		this.update_user(this.carol_profile, post_withdraw_timestamp)
+		console.log('STALE_VOTE_CREDIT', JSON.stringify({balance: this.carol_profile.balance, liquid_balance: this.carol_profile.liquid_balance, total_balance: this.carol_profile.total_balance, votes: this.carol_profile.votes, total_locked: this.state.total_locked, total_votes: this.state.total_votes, total_votes_bal: this.state.total_votes_bal}));
+		expect(this.carol_profile.balance).to.be.closeTo(expected_stale_locked, 1e-7)
+		expect(this.carol_profile.liquid_balance).to.be.closeTo(expected_stale_liquid, 1e-7)
+		expect(this.carol_profile.balance).to.be.gt(0)
+		expect(this.carol_profile.liquid_balance).to.be.gt(0)
+		expect(this.carol_profile.unlock_date).to.eq(original_unlock_date)
+		this.check_totals()
 
-	it('Regression: a fully withdrawn voter can still claim vote-based emissions', async () => {
-		const { vars: before } = await this.carol.readAAStateVars(this.coop_aa)
-		const withdrawnUser = before['user_' + this.carolAddress]
-		// withdraw is capped at 4e15 per call; finish any remaining balance.
-		if (withdrawnUser.balance > 0 || withdrawnUser.bytes_balance > 0) {
-			const { unit: withdrawUnit, error: withdrawError } = await this.carol.triggerAaWithData({
-				toAddress: this.coop_aa,
-				amount: 10_000,
-				data: { withdraw: 1 },
-			})
-			expect(withdrawError).to.be.null
-			expect(withdrawUnit).to.be.validUnit
-			const { response: withdrawResponse } = await this.network.getAaResponseToUnitOnNode(this.carol, withdrawUnit)
-			expect(withdrawResponse.bounced).to.be.false
-			expect(withdrawResponse.response.error).to.be.undefined
-			expect(withdrawResponse.response_unit).to.be.validUnit
-		}
-
-		const { vars: fullyWithdrawn } = await this.carol.readAAStateVars(this.coop_aa)
-		const fullyWithdrawnUser = fullyWithdrawn['user_' + this.carolAddress]
-		expect(fullyWithdrawnUser.balance).to.eq(0)
-		expect(fullyWithdrawnUser.bytes_balance).to.eq(0)
-		expect(fullyWithdrawnUser.total_balance).to.eq(0)
-		expect(fullyWithdrawnUser.votes).to.be.gt(0)
-
-		await this.timetravel('1d')
-		const { unit, error } = await this.carol.triggerAaWithData({
+		const post_withdraw_claim_amount = Math.floor(this.carol_profile.liquid_balance)
+		expect(post_withdraw_claim_amount).to.be.gt(0)
+		const { unit: post_claim_unit, error: post_claim_error } = await this.carol.triggerAaWithData({
 			toAddress: this.coop_aa,
-			amount: 10_000,
-			data: { claim: 1 },
+			amount: 10000,
+			data: {
+				claim: 1,
+				restake_percent: 0,
+			},
 		})
-		expect(error).to.be.null
-		expect(unit).to.be.validUnit
+		expect(post_claim_error).to.be.null
+		expect(post_claim_unit).to.be.validUnit
 
-		const { response } = await this.network.getAaResponseToUnitOnNode(this.carol, unit)
-		expect(response.bounced).to.be.false
-		expect(response.response.error).to.be.undefined
-		expect(response.response_unit).to.be.validUnit
+		const { response: post_claim_response } = await this.network.getAaResponseToUnitOnNode(this.carol, post_claim_unit)
+		expect(post_claim_response.response.error).to.be.undefined
+		expect(post_claim_response.bounced).to.be.false
+		expect(post_claim_response.response_unit).to.be.validUnit
+		expect(post_claim_response.response.responseVars.message).to.eq('Claimed')
+		const { unitObj: post_claim_unit_obj } = await this.carol.getUnitInfo({ unit: post_claim_response.response_unit })
+		expect(Utils.getExternalPayments(post_claim_unit_obj)).to.deep.equalInAnyOrder([
+			{
+				asset: this.asset,
+				address: this.carolAddress,
+				amount: post_withdraw_claim_amount,
+			},
+		])
+		this.carol_profile.liquid_balance = 0
+		const { vars: post_claim_vars } = await this.carol.readAAStateVars(this.coop_aa)
+		expect(post_claim_vars['user_' + this.carolAddress]).to.deepCloseTo(this.carol_profile, 13)
+		expect(post_claim_vars.state).to.deepCloseTo(this.state, 13)
+		expect(post_claim_vars['user_' + this.carolAddress].balance).to.be.gt(0)
+		this.check_totals()
 
-		const { unitObj } = await this.carol.getUnitInfo({ unit: response.response_unit })
-		const payments = Utils.getExternalPayments(unitObj)
-		const carolPayment = payments.find(p => p.address === this.carolAddress && p.asset === this.asset)
-		expect(carolPayment, 'withdrawn user receives a COOP payment').to.exist
-		expect(carolPayment.amount).to.be.gt(0)
+		// The original unlock date has passed; restake_percent=0 did not extend it.
+		const second_withdraw_amount = Math.min(this.carol_profile.balance, 4e15)
+		expect(second_withdraw_amount).to.be.gt(0)
+		expect(second_withdraw_amount).to.eq(this.carol_profile.balance)
+		const second_withdraw_payment = Math.floor(second_withdraw_amount + this.carol_profile.liquid_balance)
+		const { unit: second_withdraw_unit, error: second_withdraw_error } = await this.carol.triggerAaWithData({
+			toAddress: this.coop_aa,
+			amount: 10000,
+			data: {
+				withdraw: 1,
+			},
+		})
+		expect(second_withdraw_error).to.be.null
+		expect(second_withdraw_unit).to.be.validUnit
+		const { response: second_withdraw_response } = await this.network.getAaResponseToUnitOnNode(this.carol, second_withdraw_unit)
+		expect(second_withdraw_response.response.error).to.be.undefined
+		expect(second_withdraw_response.bounced).to.be.false
+		expect(second_withdraw_response.response_unit).to.be.validUnit
+		expect(second_withdraw_response.response.responseVars.message).to.eq('Withdrawn')
+		const { unitObj: second_withdraw_unit_obj } = await this.carol.getUnitInfo({ unit: second_withdraw_response.response_unit })
+		expect(Utils.getExternalPayments(second_withdraw_unit_obj)).to.deep.equalInAnyOrder([
+			{
+				asset: this.asset,
+				address: this.carolAddress,
+				amount: second_withdraw_payment,
+			},
+			{
+				address: this.governance_aa,
+				amount: 1000,
+			},
+		])
 
-		const { vars: after } = await this.carol.readAAStateVars(this.coop_aa)
-		expect(after['user_' + this.carolAddress].balance).to.eq(0)
-		expect(after['user_' + this.carolAddress].votes).to.be.gt(0)
+		const second_new_balance = this.carol_profile.balance - second_withdraw_amount
+		this.state.total_locked -= second_withdraw_amount
+		this.state.total_locked_bytes -= this.carol_profile.bytes_balance
+		this.state.total_votes_bal -= (this.carol_profile.total_balance - second_new_balance) * (this.carol_profile.votes || 0)
+		this.carol_profile.balance = second_new_balance
+		this.carol_profile.bytes_balance = 0
+		this.carol_profile.liquid_balance = 0
+		this.carol_profile.total_balance = this.carol_profile.balance
+		const { vars: second_withdraw_vars } = await this.carol.readAAStateVars(this.coop_aa)
+		expect(second_withdraw_vars['user_' + this.carolAddress]).to.deepCloseTo(this.carol_profile, 13)
+		expect(second_withdraw_vars.state).to.deepCloseTo(this.state, 13)
+		expect(this.carol_profile.balance).to.eq(0)
+		expect(this.carol_profile.votes).to.eq(stale_votes)
+		this.check_totals()
 	})
 
 
